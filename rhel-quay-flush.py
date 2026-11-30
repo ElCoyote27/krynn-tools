@@ -21,8 +21,12 @@ Requirements:
 import argparse
 import json
 import os
+import shlex
 import subprocess
 import sys
+import tempfile
+
+from quay_flush_sql import keep_checksum_sql, org_flush_sql
 
 RED    = "\033[0;31m"
 GREEN  = "\033[0;32m"
@@ -34,8 +38,9 @@ def log_warn(msg):  print(f"{YELLOW}[WARN]{NC} {msg}", flush=True)
 def log_error(msg): print(f"{RED}[ERROR]{NC} {msg}", flush=True)
 
 
-def run(cmd, check=True, timeout=300):
-    r = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=timeout)
+def run(cmd, check=True, timeout=300, env=None):
+    r = subprocess.run(cmd, shell=True, capture_output=True, text=True,
+                       timeout=timeout, env=env)
     if check and r.returncode != 0:
         raise RuntimeError(f"Command failed ({r.returncode}): {cmd}\n{r.stderr}")
     return r.stdout.strip()
@@ -57,7 +62,7 @@ def ssh(host, cmd, check=True, timeout=300, input_text=None):
 ssh.last_stderr = ""
 
 
-def ssh_psql(host, pg_ct, db_user, db_name, query, single=False):
+def ssh_psql(host, pg_ct, db_user, db_name, query, single=False, timeout=300):
     flags = "-t -A" if single else "-t"
     remote = (
         f"sudo podman exec -i {pg_ct} psql -U {db_user} -d {db_name} "
@@ -65,7 +70,7 @@ def ssh_psql(host, pg_ct, db_user, db_name, query, single=False):
     )
     if not query.endswith("\n"):
         query += "\n"
-    out = ssh(host, remote, check=True, input_text=query)
+    out = ssh(host, remote, check=True, timeout=timeout, input_text=query)
     return out.strip() if single else out
 
 
@@ -230,8 +235,9 @@ def main():
         db_user = "quayuser"
     log_info(f"Database: {db_name}, User: {db_user}")
 
-    def sql(query, single=False):
-        return ssh_psql(ssh_host, pg_ct, db_user, db_name, query, single=single)
+    def sql(query, single=False, timeout=300):
+        return ssh_psql(ssh_host, pg_ct, db_user, db_name, query,
+                        single=single, timeout=timeout)
 
     # ─── List orgs ──────────────────────────────────────────────────
     if args.list_orgs:
@@ -261,40 +267,25 @@ def main():
 
     if not args.execute:
         print()
-        print(f"[DRY-RUN] Use --execute to delete {repo_count} repositories and reset quota")
+        print(f"[DRY-RUN] Use --execute to delete {repo_count} repositories in one transaction.")
+        print("          Foreign keys are read from this database, including mirror")
+        print("          config, pull statistics, and tag notifications.")
+        print("          Blob rows use manifestblob.blob_id and uploadedblob.blob_id.")
+        print("          Placement and signature rows use storage_id.")
+        print("          Recorded namespace usage is set to 0. The quota limit is kept.")
         if args.s3_cleanup:
-            print("          --s3-cleanup will auto-detect S3 config from Quay")
+            print("          --s3-cleanup removes S3 objects no remaining repository uses.")
         sys.exit(0)
 
     print()
-
-    # ─── Delete repositories ────────────────────────────────────────
-    if repo_count > 0:
-        print("=== DELETING REPOSITORIES ===")
-        tables = ["tag", "manifestchild", "manifestlabel", "manifestsecuritystatus",
-                   "manifestblob", "manifest", "uploadedblob", "quotarepositorysize",
-                   "repositorysearchscore", "repositorypermission",
-                   "repositoryactioncount", "blobupload", "accesstoken"]
-        for table in tables:
-            print(f"Deleting from {table}... ", end="", flush=True)
-            result = sql(f"DELETE FROM {table} WHERE repository_id IN "
-                         f"(SELECT id FROM repository WHERE namespace_user_id = {org_id});")
-            print("OK" if "DELETE" in result else "SKIP")
-
-        print("Deleting repositories... ", end="", flush=True)
-        sql(f"DELETE FROM repository WHERE namespace_user_id = {org_id};")
-        remaining = sql(f"SELECT COUNT(*) FROM repository WHERE namespace_user_id = {org_id};",
-                        single=True)
-        print(f"Remaining: {remaining}")
-    else:
-        print("No repositories to delete.")
-
-    print()
-    print("=== RESETTING QUOTA ===")
-    sql(f"UPDATE quotanamespacesize SET size_bytes = 0 WHERE namespace_user_id = {org_id};")
+    print("=== DELETING REPOSITORIES ===")
+    sql(org_flush_sql(org_id), timeout=7200)
+    remaining = sql(f"SELECT COUNT(*) FROM repository WHERE namespace_user_id = {org_id};",
+                    single=True)
     new_quota = sql(f"SELECT COALESCE(size_bytes, 0) FROM quotanamespacesize "
                     f"WHERE namespace_user_id = {org_id};", single=True)
-    print(f"New quota: {new_quota} bytes")
+    print(f"Remaining repositories: {remaining}")
+    print(f"Recorded usage: {new_quota} bytes")
 
     # ─── S3 cleanup ─────────────────────────────────────────────────
     if args.s3_cleanup:
@@ -332,10 +323,50 @@ def main():
                "AWS_ACCESS_KEY_ID": s3["access_key"],
                "AWS_SECRET_ACCESS_KEY": s3["secret_key"]}
 
+        def aws(args, timeout=300, check=False):
+            if aws_cmd == "aws":
+                return run(f"aws {args}", check=check, timeout=timeout, env=env)
+            script = (
+                "export AWS_ACCESS_KEY_ID=" + shlex.quote(s3["access_key"]) + "\n"
+                "export AWS_SECRET_ACCESS_KEY=" + shlex.quote(s3["secret_key"]) + "\n"
+                "aws " + args + "\n"
+            )
+            return ssh(ssh_host, "bash -s", check=check, timeout=timeout, input_text=script)
+
+        def delete_object_batch(keys):
+            """Delete up to one S3 batch. Quiet mode returns only per-key errors."""
+            payload = json.dumps(
+                {"Objects": [{"Key": key} for key in keys], "Quiet": True})
+            bucket = shlex.quote(s3["bucket"])
+            endpoint = shlex.quote(s3["endpoint"])
+            if aws_cmd == "aws":
+                fd, name = tempfile.mkstemp(prefix="quay-s3-del-", suffix=".json")
+                try:
+                    with os.fdopen(fd, "w") as handle:
+                        handle.write(payload)
+                    return run(
+                        f"aws s3api delete-objects --bucket {bucket} "
+                        f"--delete file://{name} --endpoint-url {endpoint} "
+                        f"--no-verify-ssl",
+                        check=True, timeout=300, env=env)
+                finally:
+                    os.unlink(name)
+            script = (
+                "export AWS_ACCESS_KEY_ID=" + shlex.quote(s3["access_key"]) + "\n"
+                "export AWS_SECRET_ACCESS_KEY=" + shlex.quote(s3["secret_key"]) + "\n"
+                "tmp=$(mktemp)\n"
+                "cat > \"$tmp\" <<'EOF'\n" + payload + "\nEOF\n"
+                f"aws s3api delete-objects --bucket {bucket} "
+                f"--delete file://\"$tmp\" --endpoint-url {endpoint} "
+                f"--no-verify-ssl\n"
+                "rc=$?\n"
+                "rm -f \"$tmp\"\n"
+                "exit $rc\n"
+            )
+            return ssh(ssh_host, "bash -s", check=True, timeout=300, input_text=script)
+
         print("Identifying blobs to keep...")
-        keep_out = sql("SELECT DISTINCT content_checksum FROM imagestorage "
-                       "WHERE id IN (SELECT blob_id FROM manifestblob "
-                       "UNION SELECT blob_id FROM uploadedblob);")
+        keep_out = sql(keep_checksum_sql(), timeout=600)
         keep_hashes = set()
         for line in keep_out.splitlines():
             h = line.strip().replace("sha256:", "")
@@ -344,8 +375,10 @@ def main():
         print(f"Blobs to keep: {len(keep_hashes)}")
 
         print("Listing S3 objects...")
-        s3_out = run(f"{aws_cmd} s3 ls 's3://{s3['bucket']}/{s3['path']}/sha256/' --recursive "
-                     f"--endpoint-url '{s3['endpoint']}' --no-verify-ssl", check=False)
+        s3_out = aws(
+            f"s3 ls 's3://{s3['bucket']}/{s3['path']}/sha256/' --recursive "
+            f"--endpoint-url '{s3['endpoint']}' --no-verify-ssl",
+            timeout=3600, check=True)
         s3_paths = []
         s3_hashes = set()
         for line in s3_out.splitlines():
@@ -363,18 +396,32 @@ def main():
             print("No orphaned blobs to delete.")
         else:
             delete_paths = [p for p in s3_paths if p.rsplit("/", 1)[-1] in orphan_hashes]
-            print(f"Deleting {len(delete_paths)} orphaned objects...")
+            batch_size = 500
+            print(f"Deleting {len(delete_paths)} orphaned objects "
+                  f"in batches of {batch_size}...")
             deleted = 0
-            for path in delete_paths:
-                run(f"{aws_cmd} s3 rm 's3://{s3['bucket']}/{path}' "
-                    f"--endpoint-url '{s3['endpoint']}' --no-verify-ssl", check=False)
-                deleted += 1
-                if deleted % 500 == 0:
-                    print(f"  Deleted {deleted} / {len(delete_paths)}", flush=True)
-            print(f"  Deleted {deleted} objects total")
+            failed = 0
+            for start in range(0, len(delete_paths), batch_size):
+                chunk = delete_paths[start:start + batch_size]
+                out = delete_object_batch(chunk)
+                errors = []
+                if out:
+                    try:
+                        errors = json.loads(out).get("Errors") or []
+                    except json.JSONDecodeError:
+                        errors = []
+                failed += len(errors)
+                deleted += len(chunk) - len(errors)
+                for err in errors[:5]:
+                    log_warn(f"{err.get('Key', '')}: {err.get('Message', '')}")
+                print(f"  Deleted {deleted} / {len(delete_paths)}", flush=True)
+            print(f"  Deleted {deleted} objects, {failed} failed")
+            if failed:
+                log_warn("Some deletes failed. Re-run --s3-cleanup to retry.")
 
-            run(f"{aws_cmd} s3 rm 's3://{s3['bucket']}/{s3['path']}/uploads/' --recursive "
-                f"--endpoint-url '{s3['endpoint']}' --no-verify-ssl", check=False)
+            aws(f"s3 rm 's3://{s3['bucket']}/{s3['path']}/uploads/' --recursive "
+                f"--endpoint-url '{s3['endpoint']}' --no-verify-ssl",
+                timeout=3600, check=True)
             log_info("Upload objects cleaned")
     else:
         print()

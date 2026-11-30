@@ -20,9 +20,12 @@ import argparse
 import base64
 import json
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
+
+from quay_flush_sql import keep_checksum_sql, org_flush_sql
 
 RED    = "\033[0;31m"
 GREEN  = "\033[0;32m"
@@ -34,8 +37,9 @@ def log_warn(msg):  print(f"{YELLOW}[WARN]{NC} {msg}", flush=True)
 def log_error(msg): print(f"{RED}[ERROR]{NC} {msg}", flush=True)
 
 
-def run(cmd, check=True, timeout=300):
-    r = subprocess.run(cmd, shell=True, capture_output=True, text=True, timeout=timeout)
+def run(cmd, check=True, timeout=300, env=None):
+    r = subprocess.run(cmd, shell=True, capture_output=True, text=True,
+                       timeout=timeout, env=env)
     if check and r.returncode != 0:
         raise RuntimeError(f"Command failed ({r.returncode}): {cmd}\n{r.stderr}")
     return r.stdout.strip()
@@ -202,6 +206,18 @@ def main():
             f"psql -U {db_user} -d {db_name} {flags} -c '{escaped}'", check=check)
         return out.strip() if single else out
 
+    def psql_script(query, timeout=7200):
+        if not query.endswith("\n"):
+            query += "\n"
+        remote = f"psql -U {db_user} -d {db_name} -v ON_ERROR_STOP=1"
+        r = subprocess.run(
+            ["oc", "exec", "-i", "-n", quay_ns, pg_pod, "--", "bash", "-c", remote],
+            input=query, capture_output=True, text=True, timeout=timeout,
+        )
+        if r.returncode != 0:
+            raise RuntimeError(f"psql failed ({r.returncode}):\n{r.stderr}\n{r.stdout}")
+        return (r.stdout or "").strip()
+
     # ─── List orgs ──────────────────────────────────────────────────
     if args.list_orgs:
         log_info(f"Organizations in {db_name}:")
@@ -230,41 +246,25 @@ def main():
 
     if not args.execute:
         print()
-        print(f"[DRY-RUN] Use --execute to delete {repo_count} repositories and reset quota")
+        print(f"[DRY-RUN] Use --execute to delete {repo_count} repositories in one transaction.")
+        print("          Foreign keys are read from this database, including mirror")
+        print("          config, pull statistics, and tag notifications.")
+        print("          Blob rows use manifestblob.blob_id and uploadedblob.blob_id.")
+        print("          Placement and signature rows use storage_id.")
+        print("          Recorded namespace usage is set to 0. The quota limit is kept.")
         if args.s3_cleanup:
-            print("          --s3-cleanup will auto-detect ODF/S3 config from Quay")
+            print("          --s3-cleanup removes S3 objects no remaining repository uses.")
         sys.exit(0)
 
     print()
-
-    # ─── Delete repositories ────────────────────────────────────────
-    if repo_count > 0:
-        print("=== DELETING REPOSITORIES ===")
-        tables = ["tag", "manifestchild", "manifestlabel", "manifestsecuritystatus",
-                   "manifestblob", "manifest", "uploadedblob", "quotarepositorysize",
-                   "repositorysearchscore", "repositorypermission",
-                   "repositoryactioncount", "blobupload", "accesstoken"]
-        for table in tables:
-            print(f"Deleting from {table}... ", end="", flush=True)
-            result = sql(f"DELETE FROM {table} WHERE repository_id IN "
-                         f"(SELECT id FROM repository WHERE namespace_user_id = {org_id});")
-            print("OK" if "DELETE" in result else "SKIP")
-
-        print("Deleting repositories... ", end="", flush=True)
-        sql(f"DELETE FROM repository WHERE namespace_user_id = {org_id};")
-        remaining = sql(f"SELECT COUNT(*) FROM repository WHERE namespace_user_id = {org_id};",
-                        single=True)
-        print(f"Remaining: {remaining}")
-    else:
-        print("No repositories to delete.")
-
-    # ─── Reset quota ────────────────────────────────────────────────
-    print()
-    print("=== RESETTING QUOTA ===")
-    sql(f"UPDATE quotanamespacesize SET size_bytes = 0 WHERE namespace_user_id = {org_id};")
+    print("=== DELETING REPOSITORIES ===")
+    psql_script(org_flush_sql(org_id))
+    remaining = sql(f"SELECT COUNT(*) FROM repository WHERE namespace_user_id = {org_id};",
+                    single=True)
     new_quota = sql(f"SELECT COALESCE(size_bytes, 0) FROM quotanamespacesize "
                     f"WHERE namespace_user_id = {org_id};", single=True)
-    print(f"New quota: {new_quota} bytes")
+    print(f"Remaining repositories: {remaining}")
+    print(f"Recorded usage: {new_quota} bytes")
 
     # ─── S3 cleanup ─────────────────────────────────────────────────
     if args.s3_cleanup:
@@ -354,16 +354,25 @@ def main():
         # Set credentials in environment for aws CLI
         env = {**os.environ, "AWS_ACCESS_KEY_ID": aws_ak, "AWS_SECRET_ACCESS_KEY": aws_sk}
 
+        def aws(args, timeout=300, check=False):
+            if aws_cmd == "aws":
+                return run(f"aws {args}", check=check, timeout=timeout, env=env)
+            script = (
+                "export AWS_ACCESS_KEY_ID=" + shlex.quote(aws_ak) + "\n"
+                "export AWS_SECRET_ACCESS_KEY=" + shlex.quote(aws_sk) + "\n"
+                "aws " + args + "\n"
+            )
+            r = subprocess.run(
+                ["oc", "exec", "-i", "-n", "openshift-storage", noobaa_ep, "--", "bash", "-s"],
+                input=script, capture_output=True, text=True, timeout=timeout,
+            )
+            return (r.stdout or "").strip()
+
         print("Identifying blobs to keep...")
-        # manifestblob and uploadedblob reference imagestorage via blob_id.
-        # storage_id is the column on imagestorageplacement and
-        # imagestoragesignature only. A failed query used to come back
-        # empty and --s3-cleanup would then delete every object.
-        keep_out = sql(
-            "SELECT DISTINCT content_checksum FROM imagestorage "
-            "WHERE id IN (SELECT blob_id FROM manifestblob "
-            "UNION SELECT blob_id FROM uploadedblob);",
-            check=True)
+        # blob_id is the manifest and upload link. storage_id belongs only
+        # on placement and signature. A failed keep query must abort:
+        # an empty keep list would delete every object.
+        keep_out = psql_script(keep_checksum_sql(), timeout=600)
         keep_hashes = set()
         for line in keep_out.splitlines():
             h = line.strip().replace("sha256:", "")
@@ -372,8 +381,10 @@ def main():
         print(f"Blobs to keep: {len(keep_hashes)}")
 
         print("Listing S3 objects (this may take a while)...")
-        s3_out = run(f"{aws_cmd} s3 ls 's3://{s3_bucket}/{s3_path}/sha256/' --recursive "
-                     f"--endpoint-url '{s3_endpoint}' --no-verify-ssl", check=False)
+        s3_out = aws(
+            f"s3 ls 's3://{s3_bucket}/{s3_path}/sha256/' --recursive "
+            f"--endpoint-url '{s3_endpoint}' --no-verify-ssl",
+            timeout=3600, check=True)
         s3_paths = []
         s3_hashes = set()
         for line in s3_out.splitlines():
@@ -395,16 +406,17 @@ def main():
             print(f"Starting S3 deletion ({len(delete_paths)} objects)...")
             deleted = 0
             for path in delete_paths:
-                run(f"{aws_cmd} s3 rm 's3://{s3_bucket}/{path}' "
-                    f"--endpoint-url '{s3_endpoint}' --no-verify-ssl", check=False)
+                aws(f"s3 rm 's3://{s3_bucket}/{path}' "
+                    f"--endpoint-url '{s3_endpoint}' --no-verify-ssl")
                 deleted += 1
                 if deleted % 500 == 0:
                     print(f"  Deleted {deleted} / {len(delete_paths)}", flush=True)
             print(f"  Deleted {deleted} objects total")
 
             # Clean uploads
-            run(f"{aws_cmd} s3 rm 's3://{s3_bucket}/{s3_path}/uploads/' --recursive "
-                f"--endpoint-url '{s3_endpoint}' --no-verify-ssl", check=False)
+            aws(f"s3 rm 's3://{s3_bucket}/{s3_path}/uploads/' --recursive "
+                f"--endpoint-url '{s3_endpoint}' --no-verify-ssl",
+                timeout=3600, check=True)
             log_info("Upload objects cleaned")
     else:
         print()

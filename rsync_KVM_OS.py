@@ -10,12 +10,17 @@ hypervisor-specific configurations.
 Author: Vincent S. Cojot
 """
 
-# $Id: rsync_KVM_OS.py,v 1.25 2026/10/19 13:50:18 root Exp root $
-__version__ = "rsync_KVM_OS.py,v 1.25 2026/10/19 12:06:00 python-conversion Exp"
+# $Id: rsync_KVM_OS.py,v 1.26 2026/11/29 16:09:46 root Exp root $
+__version__ = "rsync_KVM_OS.py,v 1.26 2026/11/29 17:07:00 python-conversion Exp"
 
 #
 # VERSION HISTORY:
 # ================
+#
+# v1.26 (2026-11-29): Newline-delimited xargs file list
+#   - sync_files_parallel writes one path per line to xargs -d '\n'
+#   - A path with a space stays one file, and the list is not subject to the shell argument limit
+#   - rsync options and the per-host -P value are unchanged
 #
 # v1.21 (2026-08-22): InfoScale 9.2.1 snapshot teardown
 #   - vxsnap unprepare now uses -f to remove v30 DCO/DRL
@@ -1386,37 +1391,33 @@ done'''
             rsync_cmd.append('--dry-run')
             logger.info(f"DEBUG: Running parallel rsync with {self.host_config.threads} threads (dry-run mode)...")
 
-        # Use xargs to parallelize exactly like the original bash script:
-        # echo ${DISK_LIST}| xargs -n1 |
-        # xargs --replace -n1 -I% -P${NR_THREADS} rsync ${RSYNC_OPTIONS} % ${REMOTE_HOST}:${dst_dir}
-
+        # One path per line on stdin. xargs -d '\n' keeps a space inside a
+        # path, and the list is not placed on the shell command line.
+        # -I already takes one item at a time, so -n1 is not used.
         try:
-            # Build the command exactly like the bash version
-            files_str = ' '.join(file_list)
-            rsync_cmd_str = ' '.join(rsync_cmd)
+            command = [
+                "xargs", "-d", r"\n",
+                "-P", str(self.host_config.threads),
+                "-I", "%",
+                *rsync_cmd,
+                "%",
+                f"{self.remote_host}:{dst_dir}/",
+            ]
+            if self.debug:
+                logger.info("DEBUG: " + " ".join(shlex.quote(part) for part in command))
+            sys.stdout.flush()
 
-            # Use bash to execute the same xargs pipeline as the original
-            bash_cmd = (
-                f'echo "{files_str}" | xargs -n1 | '
-                f'xargs --replace -n1 -I% -P{self.host_config.threads} '
-                f'{rsync_cmd_str} % {self.remote_host}:{dst_dir}/'
-            )
-
-            # Debug output to see the exact command
-            if not self.debug:
-                logger.debug(f"Executing parallel rsync: {bash_cmd}")
-                import sys
-                sys.stdout.flush()  # Ensure output is flushed
-
-            # Execute with direct stdout/stderr so we can see rsync progress
             process = subprocess.Popen(
-                ['bash', '-c', bash_cmd],
-                stdout=None,  # Use parent's stdout
-                stderr=None   # Use parent's stderr
+                command,
+                stdin=subprocess.PIPE,
+                text=True,
             )
 
             # Track this process for cleanup
             self.child_processes.append(process)
+            assert process.stdin is not None
+            process.stdin.write("\n".join(file_list) + "\n")
+            process.stdin.close()
 
             # Wait for completion
             returncode = process.wait()
@@ -1426,7 +1427,7 @@ done'''
                 self.child_processes.remove(process)
 
             if returncode != 0:
-                raise subprocess.CalledProcessError(returncode, bash_cmd)
+                raise subprocess.CalledProcessError(returncode, command)
 
             return True
 
