@@ -483,6 +483,10 @@ def main():
     CHUNK_SIZE = 10000
     all_missing = []
     total_checked = total_ok = total_errors = 0
+    log_info(
+        f"Checking {actual_count} blobs inside the Quay pod, "
+        f"{CHUNK_SIZE} at a time. No output for several minutes is normal; "
+        "progress is printed when each chunk finishes.")
 
     for chunk_start in range(0, actual_count, CHUNK_SIZE):
         chunk_end = min(chunk_start + CHUNK_SIZE, actual_count)
