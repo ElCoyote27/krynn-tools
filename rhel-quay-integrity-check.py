@@ -11,8 +11,7 @@ container, database, Quay container, and S3 config.
 
 Requirements:
   - SSH access with passwordless sudo to the target host
-  - python3 (with PyYAML if available; regex fallback otherwise)
-  - boto3 (on remote host, inside Quay container, or locally)
+  - python3 on the Quay host (stdlib only; the S3 check does not run in the container)
 
 Examples:
   # Scan central quay
@@ -25,6 +24,7 @@ Examples:
 import argparse
 import json
 import os
+import socket
 import subprocess
 import sys
 import tempfile
@@ -147,41 +147,137 @@ def _extract_s3_regex(config_yaml):
     }
 
 
-# ─── Checker script (runs on remote or inside container) ────────────
+def target_is_local(host):
+    """True when the S3 check would run on this same machine."""
+    name = host.split("@")[-1].strip("[]")
+    if name in ("localhost", "127.0.0.1", "::1"):
+        return True
+    if name in (socket.gethostname(), socket.getfqdn()):
+        return True
+    try:
+        target_ips = {item[4][0] for item in socket.getaddrinfo(name, None)}
+    except OSError:
+        return False
+    local_ips = {"127.0.0.1", "::1"}
+    try:
+        local_ips.add(socket.gethostbyname(socket.gethostname()))
+    except OSError:
+        pass
+    return bool(target_ips & local_ips)
+
+
+# ─── Checker script (runs on the Quay host, never in the container) ─
 CHECKER_SCRIPT = r'''
-import boto3, botocore, sys, json, urllib3
-urllib3.disable_warnings()
-cfg = json.load(open('/tmp/_integrity_creds.json'))
-s3 = boto3.client('s3', endpoint_url=cfg['endpoint'],
-    aws_access_key_id=cfg['access_key'],
-    aws_secret_access_key=cfg['secret_key'], verify=False)
-BUCKET, PREFIX = cfg['bucket'], cfg['path']
-BATCH   = cfg.get('batch_size', 500)
-VERBOSE = cfg.get('verbose', False)
+import os, sys, json, hashlib, hmac, datetime, ssl, http.client
+from urllib.parse import urlparse, quote
+
+# S3 is internal. Drop the proxy even if this host sourced /etc/profile.d/proxy.sh.
+for _k in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"):
+    os.environ.pop(_k, None)
+
+cfg = json.load(open(sys.argv[1]))
+endpoint = cfg["endpoint"].rstrip("/")
+parsed = urlparse(endpoint)
+connect_host = parsed.hostname
+header_host = parsed.netloc
+bucket = cfg["bucket"]
+prefix = cfg["path"]
+region = cfg.get("region") or "us-east-1"
+service = "s3"
+empty = hashlib.sha256(b"").hexdigest()
+ctx = ssl._create_unverified_context()
+BATCH = cfg.get("batch_size", 500)
+VERBOSE = cfg.get("verbose", False)
+
+def sign_headers(canon_uri):
+    now = datetime.datetime.utcnow()
+    amz_date = now.strftime("%Y%m%dT%H%M%SZ")
+    datestamp = now.strftime("%Y%m%d")
+    headers = {
+        "host": header_host,
+        "x-amz-date": amz_date,
+        "x-amz-content-sha256": empty,
+    }
+    signed = sorted(headers)
+    canon_headers = "".join("%s:%s\n" % (hk, headers[hk]) for hk in signed)
+    signed_headers = ";".join(signed)
+    canon = "\n".join(["HEAD", canon_uri, "", canon_headers, signed_headers, empty])
+    scope = "%s/%s/%s/aws4_request" % (datestamp, region, service)
+    sts = "\n".join(["AWS4-HMAC-SHA256", amz_date, scope, hashlib.sha256(canon.encode()).hexdigest()])
+    def sign(keyb, msg):
+        return hmac.new(keyb, msg.encode(), hashlib.sha256).digest()
+    k = sign(("AWS4" + cfg["secret_key"]).encode(), datestamp)
+    k = sign(k, region)
+    k = sign(k, service)
+    k = sign(k, "aws4_request")
+    sig = hmac.new(k, sts.encode(), hashlib.sha256).hexdigest()
+    headers["Authorization"] = (
+        "AWS4-HMAC-SHA256 Credential=%s/%s, SignedHeaders=%s, Signature=%s"
+        % (cfg["access_key"], scope, signed_headers, sig))
+    return headers
+
+def connect():
+    port = parsed.port
+    if parsed.scheme == "https":
+        return http.client.HTTPSConnection(
+            connect_host, port or 443, context=ctx, timeout=60)
+    return http.client.HTTPConnection(connect_host, port or 80, timeout=60)
+
+conn = connect()
+
+def status_for(canon_uri):
+    global conn
+    last = None
+    for attempt in (1, 2):
+        try:
+            conn.request("HEAD", canon_uri, headers=sign_headers(canon_uri))
+            resp = conn.getresponse()
+            resp.read()
+            return resp.status
+        except Exception as exc:
+            last = exc
+            try:
+                conn.close()
+            except Exception:
+                pass
+            conn = connect()
+            if attempt == 2:
+                raise last
+
 missing, checked, ok_count, errors = [], 0, 0, 0
 for line in sys.stdin:
     cs = line.strip()
-    if not cs or not cs.startswith('sha256:'): continue
+    if not cs or not cs.startswith("sha256:"):
+        continue
     digest = cs[7:]
-    key = f"{PREFIX}/sha256/{digest[:2]}/{digest}"
+    key = "%s/sha256/%s/%s" % (prefix, digest[:2], digest)
+    canon_uri = "/" + "/".join(quote(p, safe="") for p in [bucket] + key.split("/"))
     try:
-        s3.head_object(Bucket=BUCKET, Key=key); ok_count += 1
-    except botocore.exceptions.ClientError as e:
-        code = e.response['Error']['Code']
-        if code in ('404', 'NoSuchKey'): missing.append(cs)
+        code = status_for(canon_uri)
+        if code == 200:
+            ok_count += 1
+        elif code == 404:
+            missing.append(cs)
         else:
             errors += 1
-            if VERBOSE: print(f"S3_ERROR {cs} {code}", file=sys.stderr, flush=True)
-    except Exception as e:
+            if VERBOSE:
+                print("S3_ERROR %s HTTP %s" % (cs, code), file=sys.stderr, flush=True)
+    except Exception as exc:
         errors += 1
-        if VERBOSE: print(f"S3_ERROR {cs} {e}", file=sys.stderr, flush=True)
+        if VERBOSE:
+            print("S3_ERROR %s %s" % (cs, exc), file=sys.stderr, flush=True)
     checked += 1
-    if checked % BATCH == 0: print(f"PROGRESS {checked} {len(missing)} {errors}", flush=True)
-print(f"PROGRESS {checked} {len(missing)} {errors}", flush=True)
+    if checked % BATCH == 0:
+        print("PROGRESS %s %s %s" % (checked, len(missing), errors), flush=True)
+print("PROGRESS %s %s %s" % (checked, len(missing), errors), flush=True)
 print("RESULTS_START", flush=True)
 print(json.dumps({"checked": checked, "ok": ok_count, "missing": len(missing),
     "errors": errors, "missing_digests": missing}), flush=True)
 print("RESULTS_END", flush=True)
+try:
+    conn.close()
+except Exception:
+    pass
 '''
 
 
@@ -381,46 +477,37 @@ def main():
     raw_output = ""
 
     try:
-        # Prefer remote host with boto3
-        has_boto3 = ssh(ssh_host, "python3 -c 'import boto3'", check=False)
-        if has_boto3 is not None and subprocess.run(
-                f"ssh {ssh_host} python3 -c 'import boto3'",
-                shell=True, capture_output=True).returncode == 0:
-            log_info("Running check on remote host")
-            run(f"scp -q {check_file.name} {ssh_host}:/tmp/_integrity_check.py")
-            run(f"scp -q {digest_file.name} {ssh_host}:/tmp/_integrity_digests.txt")
-            run(f"scp -q {creds_file.name} {ssh_host}:/tmp/_integrity_creds.json")
-            raw_output = ssh(ssh_host,
-                "cat /tmp/_integrity_digests.txt | python3 /tmp/_integrity_check.py",
-                check=False)
-
-        elif quay_ct and subprocess.run(
-                f"ssh {ssh_host} 'sudo podman exec {quay_ct} python3 -c \"import boto3\"'",
-                shell=True, capture_output=True).returncode == 0:
-            log_info("Running check inside Quay container")
-            run(f"scp -q {check_file.name} {ssh_host}:/tmp/_integrity_check.py")
-            run(f"scp -q {digest_file.name} {ssh_host}:/tmp/_integrity_digests.txt")
-            run(f"scp -q {creds_file.name} {ssh_host}:/tmp/_integrity_creds.json")
-            ssh(ssh_host, f"sudo podman cp /tmp/_integrity_check.py {quay_ct}:/tmp/")
-            ssh(ssh_host, f"sudo podman cp /tmp/_integrity_digests.txt {quay_ct}:/tmp/")
-            ssh(ssh_host, f"sudo podman cp /tmp/_integrity_creds.json {quay_ct}:/tmp/")
-            raw_output = ssh(ssh_host,
-                f"sudo podman exec {quay_ct} bash -c "
-                f"'cat /tmp/_integrity_digests.txt | python3 /tmp/_integrity_check.py'",
-                check=False)
-
-        elif subprocess.run("python3 -c 'import boto3'",
-                            shell=True, capture_output=True).returncode == 0:
-            log_info("Running check locally")
-            r = subprocess.run(
-                f"cat {digest_file.name} | python3 {check_file.name}",
-                shell=True, capture_output=True, text=True, timeout=7200,
-                env={**os.environ})
-            raw_output = r.stdout.strip()
+        # The Quay container has its own proxy environment. The S3 HEAD loop
+        # always runs with the host python, on the machine that runs Quay.
+        log_info("S3 calls ignore http_proxy.")
+        log_info(
+            f"Checking {actual_count} blobs. No output for several minutes is normal; "
+            "progress is printed when the check finishes.")
+        if target_is_local(ssh_host):
+            log_info("Running S3 check with this host's python, outside the Quay container")
+            env = os.environ.copy()
+            for key in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY",
+                        "all_proxy", "ALL_PROXY"):
+                env.pop(key, None)
+            with open(digest_file.name) as digests:
+                result = subprocess.run(
+                    [sys.executable, check_file.name, creds_file.name],
+                    stdin=digests, capture_output=True, text=True,
+                    timeout=7200, env=env)
+            raw_output = (result.stdout or "").strip()
         else:
-            log_error("python3+boto3 not available locally, on remote host, or in Quay container")
-            log_info("Install: pip3 install boto3")
-            sys.exit(1)
+            log_info(f"Running S3 check on {ssh_host} with that host's python, outside the Quay container")
+            run(f"scp -q {check_file.name} {ssh_host}:/tmp/_integrity_check.py")
+            run(f"scp -q {digest_file.name} {ssh_host}:/tmp/_integrity_digests.txt")
+            run(f"scp -q {creds_file.name} {ssh_host}:/tmp/_integrity_creds.json")
+            raw_output = ssh(ssh_host,
+                "python3 /tmp/_integrity_check.py /tmp/_integrity_creds.json "
+                "< /tmp/_integrity_digests.txt",
+                check=False, timeout=7200)
+            ssh(ssh_host,
+                "rm -f /tmp/_integrity_check.py /tmp/_integrity_digests.txt "
+                "/tmp/_integrity_creds.json",
+                check=False)
     finally:
         os.unlink(check_file.name)
         os.unlink(digest_file.name)
