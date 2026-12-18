@@ -63,9 +63,17 @@ def oc(args, check=True):
 
 
 def oc_exec(ns, pod, cmd, check=True, timeout=600, container=None):
-    c_flag = f"-c {container}" if container else ""
-    full = f"oc exec -n {ns} {pod} {c_flag} -- bash -c {repr(cmd)}"
-    return run(full, check=check, timeout=timeout)
+    # argv/list form so `cmd` reaches the in-pod `bash -c` verbatim. The old
+    # `bash -c {repr(cmd)}` + run(shell=True) broke any command containing a
+    # single quote (psql probes like `!= 'postgres'`), causing silent failures.
+    argv = ["oc", "exec", "-n", ns, pod]
+    if container:
+        argv += ["-c", container]
+    argv += ["--", "bash", "-c", cmd]
+    r = subprocess.run(argv, capture_output=True, text=True, timeout=timeout)
+    if check and r.returncode != 0:
+        raise RuntimeError(f"oc exec failed ({r.returncode}): {cmd}\n{r.stderr}")
+    return r.stdout.strip()
 
 
 def human_size(b):

@@ -31,7 +31,7 @@ import os
 import subprocess
 import sys
 import time
-from datetime import datetime
+from datetime import datetime, timezone
 
 NS_OBS  = "open-cluster-management-observability"
 NS_STOR = "openshift-storage"
@@ -55,6 +55,23 @@ def oc(args, check=True, timeout=120):
 def oc_exec(ns, resource, cmd, check=True, timeout=120):
     """oc exec into a pod or deploy/sts resource."""
     return run(f"oc exec -n {ns} {resource} -- {cmd}", check=check, timeout=timeout)
+
+
+def tools_pod_name():
+    """Pod name behind deploy/rook-ceph-tools. oc cp cannot target the deployment."""
+    raw = oc(
+        f"get pods -n {NS_STOR} -l app=rook-ceph-tools "
+        f"--field-selector=status.phase=Running "
+        f"-o jsonpath='{{.items[0].metadata.name}}'",
+        check=False,
+    )
+    name = (raw or "").strip().strip("'\"")
+    if not name:
+        raise RuntimeError(
+            f"No running pod with label app=rook-ceph-tools in {NS_STOR}. "
+            f"{TOOLS} works for oc exec, but oc cp needs that pod."
+        )
+    return name
 
 
 def ceph(cmd, check=False):
@@ -87,6 +104,12 @@ def main():
     if confirm.lower() != "y":
         print("Aborted.")
         sys.exit(0)
+
+    try:
+        tools_pod_name()
+    except RuntimeError as exc:
+        print(f"ERROR: {exc}")
+        sys.exit(1)
 
     ceph_recovery_boosted = False
     orig_full = orig_backfill = orig_near = ""
@@ -315,7 +338,7 @@ def main():
     print()
     print("=== [7/8] Creating fresh bucket and patching secret ===")
 
-    new_bucket = f"{OBC_NAME}-{datetime.utcnow().strftime('%Y%m%d-%H%M%S')}"
+    new_bucket = f"{OBC_NAME}-{datetime.now(timezone.utc).strftime('%Y%m%d-%H%M%S')}"
     print(f"  New bucket: {new_bucket}")
 
     # Create bucket via S3 API using a python script inside rook-ceph-tools
@@ -352,13 +375,9 @@ assert r.status in (200, 409), f"Bucket creation failed: {r.reason}"
         script_path = sf.name
 
     try:
-        run(f"oc cp {creds_path} {NS_STOR}/{TOOLS.replace('deploy/', '')}:/tmp/_bfg_creds.json")
-        # For deploy/ we need to get the actual pod name
-        tools_pod = oc(f"get pods -n {NS_STOR} -l app=rook-ceph-tools "
-                       f"-o jsonpath='{{.items[0].metadata.name}}'", check=False)
-        if tools_pod:
-            run(f"oc cp {creds_path} {NS_STOR}/{tools_pod}:/tmp/_bfg_creds.json")
-            run(f"oc cp {script_path} {NS_STOR}/{tools_pod}:/tmp/_bfg_create_bucket.py")
+        tools_pod = tools_pod_name()
+        run(f"oc cp {creds_path} {NS_STOR}/{tools_pod}:/tmp/_bfg_creds.json")
+        run(f"oc cp {script_path} {NS_STOR}/{tools_pod}:/tmp/_bfg_create_bucket.py")
         print("  Creating bucket via S3 API...")
         result = ceph("python3 /tmp/_bfg_create_bucket.py")
         print(f"  {result}")

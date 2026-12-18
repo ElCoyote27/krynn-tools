@@ -49,8 +49,17 @@ def oc(args, check=True):
     return run(f"oc {args}", check=check)
 
 
-def oc_exec(ns, pod, cmd, check=True):
-    return run(f"oc exec -n {ns} {pod} -- bash -c {repr(cmd)}", check=check)
+def oc_exec(ns, pod, cmd, check=True, timeout=600):
+    # argv/list form: `cmd` is passed verbatim to the in-pod `bash -c`. The old
+    # `bash -c {repr(cmd)}` combined with run(shell=True) shattered any command
+    # containing a single quote (e.g. the `psql ... != 'postgres'` probes), so
+    # DB detection silently failed and orgs looked "not found".
+    r = subprocess.run(
+        ["oc", "exec", "-n", ns, pod, "--", "bash", "-c", cmd],
+        capture_output=True, text=True, timeout=timeout)
+    if check and r.returncode != 0:
+        raise RuntimeError(f"oc exec failed ({r.returncode}): {cmd}\n{r.stderr}")
+    return r.stdout.strip()
 
 
 def extract_s3_config(config_yaml):
@@ -234,15 +243,42 @@ def main():
     log_info(f"Organization: {org_name} (ID: {org_id})")
     print()
 
-    repo_count = int(sql(f"SELECT COUNT(*) FROM repository WHERE namespace_user_id = {org_id};",
-                         single=True) or "0")
+    def _count(query):
+        v = sql(query, single=True)
+        return int(v) if v and v.isdigit() else 0
+
+    _ROBOT_PREFIX = ("split_part(replace(u.username, 'robot$', ''), '+', 1) = '"
+                     + org_name + "'")
+    repo_count = _count(f"SELECT count(*) FROM repository WHERE namespace_user_id = {org_id};")
+    tag_count = _count(
+        f"SELECT count(*) FROM tag t JOIN repository r ON r.id = t.repository_id "
+        f"WHERE r.namespace_user_id = {org_id};")
+    mirror_count = _count(
+        f"SELECT count(*) FROM repomirrorconfig WHERE repository_id IN "
+        f"(SELECT id FROM repository WHERE namespace_user_id = {org_id});")
+    org_blobs = _count(
+        f"SELECT count(DISTINCT i.id) FROM imagestorage i "
+        f"JOIN manifestblob mb ON mb.blob_id = i.id "
+        f"JOIN manifest m ON m.id = mb.manifest_id "
+        f"JOIN repository r ON r.id = m.repository_id "
+        f"WHERE r.namespace_user_id = {org_id};")
+    robots_total = _count("SELECT count(DISTINCT robot_account_id) FROM robotaccountmetadata;")
+    robots_org = _count(
+        "SELECT count(DISTINCT ram.robot_account_id) FROM robotaccountmetadata ram "
+        f"JOIN \"user\" u ON u.id = ram.robot_account_id WHERE {_ROBOT_PREFIX};")
+    all_blobs = _count("SELECT count(*) FROM imagestorage;")
     quota_bytes = int(sql(
         f"SELECT COALESCE(size_bytes, 0) FROM quotanamespacesize "
         f"WHERE namespace_user_id = {org_id};", single=True) or "0")
     quota_gb = quota_bytes // (1024**3)
 
     print(f"Repositories: {repo_count}")
+    print(f"Tags: {tag_count}")
+    print(f"Mirror configs: {mirror_count}")
     print(f"Quota: {quota_gb} GB ({quota_bytes} bytes)")
+    print(f"Blobs (in '{org_name}'): {org_blobs}   Blobs (all orgs): {all_blobs}")
+    print(f"Robot accounts kept: {robots_org} in '{org_name}' "
+          f"({robots_total} total across all orgs)")
 
     if not args.execute:
         print()
@@ -252,6 +288,15 @@ def main():
         print("          Blob rows use manifestblob.blob_id and uploadedblob.blob_id.")
         print("          Placement and signature rows use storage_id.")
         print("          Recorded namespace usage is set to 0. The quota limit is kept.")
+        print("          Robot accounts and blobs shared with other orgs are never deleted.")
+        rlist = sql(
+            "SELECT ram.robot_account_id || '  ' || u.username "
+            "FROM robotaccountmetadata ram JOIN \"user\" u ON u.id = ram.robot_account_id "
+            f"WHERE {_ROBOT_PREFIX} ORDER BY 1;")
+        if rlist:
+            print("          Robot accounts that will be preserved:")
+            for line in rlist.splitlines():
+                print(f"            {line}")
         if args.s3_cleanup:
             print("          --s3-cleanup removes S3 objects no remaining repository uses.")
         sys.exit(0)
@@ -265,6 +310,15 @@ def main():
                     f"WHERE namespace_user_id = {org_id};", single=True)
     print(f"Remaining repositories: {remaining}")
     print(f"Recorded usage: {new_quota} bytes")
+
+    after_robots = _count("SELECT count(DISTINCT robot_account_id) FROM robotaccountmetadata;")
+    after_all_blobs = _count("SELECT count(*) FROM imagestorage;")
+    if after_robots == robots_total:
+        log_info(f"Robot accounts intact: {after_robots} total (unchanged)")
+    else:
+        log_warn(f"ROBOT COUNT CHANGED {robots_total} -> {after_robots}; "
+                 "investigate before re-mirror")
+    print(f"Blobs remaining (all orgs): {after_all_blobs} (shared blobs preserved)")
 
     # ─── S3 cleanup ─────────────────────────────────────────────────
     if args.s3_cleanup:
@@ -336,38 +390,6 @@ def main():
         log_info(f"S3 Path:     {s3_path}")
         log_info(f"S3 Endpoint: {s3_endpoint}")
 
-        # Find aws CLI
-        aws_cmd = ""
-        if subprocess.run("command -v aws", shell=True, capture_output=True).returncode == 0:
-            aws_cmd = "aws"
-            log_info("Using local aws CLI")
-        else:
-            noobaa_ep = oc("get pods -n openshift-storage -l app=noobaa-endpoint "
-                           "-o jsonpath='{.items[0].metadata.name}'", check=False)
-            if noobaa_ep:
-                aws_cmd = f"oc exec -n openshift-storage {noobaa_ep} -- aws"
-                log_info(f"Using NooBaa endpoint pod: {noobaa_ep}")
-            else:
-                log_error("aws CLI not available. Install: pip3 install awscli")
-                sys.exit(1)
-
-        # Set credentials in environment for aws CLI
-        env = {**os.environ, "AWS_ACCESS_KEY_ID": aws_ak, "AWS_SECRET_ACCESS_KEY": aws_sk}
-
-        def aws(args, timeout=300, check=False):
-            if aws_cmd == "aws":
-                return run(f"aws {args}", check=check, timeout=timeout, env=env)
-            script = (
-                "export AWS_ACCESS_KEY_ID=" + shlex.quote(aws_ak) + "\n"
-                "export AWS_SECRET_ACCESS_KEY=" + shlex.quote(aws_sk) + "\n"
-                "aws " + args + "\n"
-            )
-            r = subprocess.run(
-                ["oc", "exec", "-i", "-n", "openshift-storage", noobaa_ep, "--", "bash", "-s"],
-                input=script, capture_output=True, text=True, timeout=timeout,
-            )
-            return (r.stdout or "").strip()
-
         print("Identifying blobs to keep...")
         # blob_id is the manifest and upload link. storage_id belongs only
         # on placement and signature. A failed keep query must abort:
@@ -378,46 +400,143 @@ def main():
             h = line.strip().replace("sha256:", "")
             if h:
                 keep_hashes.add(h)
+        if not keep_hashes:
+            log_error("keep-list is empty; refusing to delete (would wipe all blobs)")
+            sys.exit(1)
         print(f"Blobs to keep: {len(keep_hashes)}")
 
-        print("Listing S3 objects (this may take a while)...")
-        s3_out = aws(
-            f"s3 ls 's3://{s3_bucket}/{s3_path}/sha256/' --recursive "
-            f"--endpoint-url '{s3_endpoint}' --no-verify-ssl",
-            timeout=3600, check=True)
-        s3_paths = []
-        s3_hashes = set()
-        for line in s3_out.splitlines():
-            parts = line.split()
-            if len(parts) >= 4:
-                path = parts[3]
-                s3_paths.append(path)
-                h = path.rsplit("/", 1)[-1] if "/" in path else path
-                s3_hashes.add(h)
-        print(f"Total S3 objects: {len(s3_paths)}")
+        # Executor: prefer boto3 inside the Quay pod (no external deps; same
+        # pod/endpoint/creds the integrity-check already uses). NooBaa/ceph pods
+        # ship no aws CLI, so boto3-in-pod is the portable default; local aws
+        # remains a fallback.
+        GC_SCRIPT = r"""
+import boto3, botocore, json, sys, urllib3, threading
+from concurrent.futures import ThreadPoolExecutor
+urllib3.disable_warnings()
+cfg = json.load(open('/tmp/_s3gc_creds.json'))
+keep = set()
+for line in open('/tmp/_s3gc_keep.txt'):
+    h = line.strip().replace('sha256:', '')
+    if h:
+        keep.add(h)
+BUCKET, PREFIX = cfg['bucket'], cfg['path']
+_local = threading.local()
+def _client():
+    c = getattr(_local, 'c', None)
+    if c is None:
+        c = _local.c = boto3.client('s3', endpoint_url=cfg['endpoint'],
+            aws_access_key_id=cfg['access_key'],
+            aws_secret_access_key=cfg['secret_key'], verify=False)
+    return c
 
-        orphan_hashes = s3_hashes - keep_hashes
-        print(f"Orphaned blobs: {len(orphan_hashes)}")
+def purge(prefix, keep_set=None):
+    deleted = [0]
+    batch = []
+    def flush():
+        if not batch:
+            return
+        objs = [{'Key': k} for k in batch]
+        try:
+            _client().delete_objects(Bucket=BUCKET, Delete={'Objects': objs, 'Quiet': True})
+            deleted[0] += len(batch)
+        except Exception as e:
+            print('DEL_ERR %s' % e, file=sys.stderr, flush=True)
+        del batch[:]
+    paginator = _client().get_paginator('list_objects_v2')
+    for page in paginator.paginate(Bucket=BUCKET, Prefix=prefix):
+        for o in page.get('Contents', []):
+            key = o['Key']
+            if keep_set is not None and key.rsplit('/', 1)[-1] in keep_set:
+                continue
+            batch.append(key)
+            if len(batch) >= 1000:
+                flush()
+                if deleted[0] and deleted[0] % 5000 == 0:
+                    print('Deleted %d ...' % deleted[0], flush=True)
+    flush()
+    return deleted[0]
 
-        if not orphan_hashes:
-            print("No orphaned blobs to delete.")
-        else:
-            delete_paths = [p for p in s3_paths if p.rsplit("/", 1)[-1] in orphan_hashes]
-            print(f"Starting S3 deletion ({len(delete_paths)} objects)...")
+sha_prefix = PREFIX.rstrip('/') + '/sha256/'
+print('Listing objects under %s (this may take a while)...' % sha_prefix, flush=True)
+total = 0
+paginator = _client().get_paginator('list_objects_v2')
+for page in paginator.paginate(Bucket=BUCKET, Prefix=sha_prefix):
+    total += len(page.get('Contents', []))
+print('Total S3 objects: %d' % total, flush=True)
+deleted = purge(sha_prefix, keep)
+print('Orphaned blobs deleted: %d' % deleted, flush=True)
+up = purge(PREFIX.rstrip('/') + '/uploads/', None)
+if up:
+    print('Upload objects cleaned: %d' % up, flush=True)
+print('GC_DONE %d' % deleted, flush=True)
+"""
+
+        import tempfile
+        quay_app_pod = ""
+        names = oc(f"get pods -n {quay_ns} -l quay-component=quay-app -o name", check=False)
+        for n in names.splitlines():
+            pod = n.split("/")[-1].strip()
+            if not pod:
+                continue
+            phase = oc(f"get pod {pod} -n {quay_ns} -o jsonpath='{{.status.phase}}'",
+                       check=False)
+            if phase.strip() == "Running":
+                quay_app_pod = pod
+                break
+
+        creds = {"bucket": s3_bucket, "path": s3_path, "endpoint": s3_endpoint,
+                 "access_key": aws_ak, "secret_key": aws_sk}
+
+        if quay_app_pod:
+            log_info(f"Using boto3 inside Quay pod: {quay_app_pod}")
+            cf = tempfile.NamedTemporaryFile("w", suffix=".json", delete=False)
+            json.dump(creds, cf); cf.close()
+            kf = tempfile.NamedTemporaryFile("w", suffix=".txt", delete=False)
+            kf.write("\n".join(keep_hashes)); kf.close()
+            sf = tempfile.NamedTemporaryFile("w", suffix=".py", delete=False)
+            sf.write(GC_SCRIPT); sf.close()
+            try:
+                run(f"oc cp {cf.name} {quay_ns}/{quay_app_pod}:/tmp/_s3gc_creds.json")
+                run(f"oc cp {kf.name} {quay_ns}/{quay_app_pod}:/tmp/_s3gc_keep.txt")
+                run(f"oc cp {sf.name} {quay_ns}/{quay_app_pod}:/tmp/_s3gc_script.py")
+                rc = subprocess.run(
+                    ["oc", "exec", "-i", "-n", quay_ns, quay_app_pod, "--",
+                     "python3", "/tmp/_s3gc_script.py"], timeout=7200).returncode
+                if rc != 0:
+                    log_error(f"in-pod GC exited rc={rc}")
+                    sys.exit(1)
+            finally:
+                for _f in (cf.name, kf.name, sf.name):
+                    try:
+                        os.unlink(_f)
+                    except OSError:
+                        pass
+        elif subprocess.run("command -v aws", shell=True, capture_output=True).returncode == 0:
+            log_info("Quay pod boto3 path unavailable; using local aws CLI")
+            env = {**os.environ, "AWS_ACCESS_KEY_ID": aws_ak,
+                   "AWS_SECRET_ACCESS_KEY": aws_sk}
+            print("Listing S3 objects (this may take a while)...")
+            s3_out = run(f"aws s3 ls 's3://{s3_bucket}/{s3_path}/sha256/' --recursive "
+                         f"--endpoint-url '{s3_endpoint}' --no-verify-ssl",
+                         check=True, timeout=3600, env=env)
+            s3_paths = [p.split()[3] for p in s3_out.splitlines() if len(p.split()) >= 4]
+            orphans = [p for p in s3_paths if p.rsplit("/", 1)[-1] not in keep_hashes]
+            print(f"Orphaned blobs: {len(orphans)}")
             deleted = 0
-            for path in delete_paths:
-                aws(f"s3 rm 's3://{s3_bucket}/{path}' "
-                    f"--endpoint-url '{s3_endpoint}' --no-verify-ssl")
+            for path in orphans:
+                run(f"aws s3 rm 's3://{s3_bucket}/{path}' "
+                    f"--endpoint-url '{s3_endpoint}' --no-verify-ssl",
+                    check=False, timeout=300, env=env)
                 deleted += 1
                 if deleted % 500 == 0:
-                    print(f"  Deleted {deleted} / {len(delete_paths)}", flush=True)
-            print(f"  Deleted {deleted} objects total")
-
-            # Clean uploads
-            aws(f"s3 rm 's3://{s3_bucket}/{s3_path}/uploads/' --recursive "
+                    print(f"  Deleted {deleted} / {len(orphans)}", flush=True)
+            run(f"aws s3 rm 's3://{s3_bucket}/{s3_path}/uploads/' --recursive "
                 f"--endpoint-url '{s3_endpoint}' --no-verify-ssl",
-                timeout=3600, check=True)
-            log_info("Upload objects cleaned")
+                check=False, timeout=3600, env=env)
+            print(f"  Deleted {deleted} objects total")
+        else:
+            log_error("No boto3 in Quay pod and no local aws CLI; cannot clean S3")
+            sys.exit(1)
     else:
         print()
         print("=== DONE ===")

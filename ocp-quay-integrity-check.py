@@ -175,39 +175,51 @@ def _extract_s3_regex(config_yaml):
 
 # ─── The python script that runs inside the quay pod ────────────────
 CHECKER_SCRIPT = r'''
-import boto3, botocore, sys, json, urllib3
+import boto3, botocore, sys, json, urllib3, threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 urllib3.disable_warnings()
 cfg = json.load(open('/tmp/_integrity_creds.json'))
-s3 = boto3.client('s3', endpoint_url=cfg['endpoint'],
-    aws_access_key_id=cfg['access_key'],
-    aws_secret_access_key=cfg['secret_key'], verify=False)
 BUCKET, PREFIX = cfg['bucket'], cfg['path']
 BATCH   = cfg.get('batch_size', 500)
 VERBOSE = cfg.get('verbose', False)
-missing, checked, ok_count, errors = [], 0, 0, 0
-for line in sys.stdin:
-    cs = line.strip()
-    if not cs or not cs.startswith('sha256:'): continue
+WORKERS = int(cfg.get('workers', 24) or 24)
+_local = threading.local()
+def _client():
+    c = getattr(_local, 'c', None)
+    if c is None:
+        c = _local.c = boto3.client('s3', endpoint_url=cfg['endpoint'],
+            aws_access_key_id=cfg['access_key'],
+            aws_secret_access_key=cfg['secret_key'], verify=False)
+    return c
+def check(cs):
     digest = cs[7:]
-    key = f"{PREFIX}/sha256/{digest[:2]}/{digest}"
+    key = PREFIX + '/sha256/' + digest[:2] + '/' + digest
     try:
-        s3.head_object(Bucket=BUCKET, Key=key); ok_count += 1
+        _client().head_object(Bucket=BUCKET, Key=key)
+        return (cs, 'ok')
     except botocore.exceptions.ClientError as e:
         code = e.response['Error']['Code']
-        if code in ('404', 'NoSuchKey'): missing.append(cs)
+        if code in ('404', 'NoSuchKey'): return (cs, 'missing')
+        return (cs, 'err:' + str(code))
+    except Exception as e:
+        return (cs, 'err:' + str(e))
+dig = [l.strip() for l in sys.stdin if l.strip().startswith('sha256:')]
+missing, checked, ok_count, errors = [], 0, 0, 0
+with ThreadPoolExecutor(max_workers=WORKERS) as ex:
+    for cs, st in [f.result() for f in as_completed([ex.submit(check, d) for d in dig])]:
+        checked += 1
+        if st == 'ok': ok_count += 1
+        elif st == 'missing': missing.append(cs)
         else:
             errors += 1
-            if VERBOSE: print(f"S3_ERROR {cs} {code}", file=sys.stderr, flush=True)
-    except Exception as e:
-        errors += 1
-        if VERBOSE: print(f"S3_ERROR {cs} {e}", file=sys.stderr, flush=True)
-    checked += 1
-    if checked % BATCH == 0: print(f"PROGRESS {checked} {len(missing)} {errors}", flush=True)
-print(f"PROGRESS {checked} {len(missing)} {errors}", flush=True)
-print("RESULTS_START", flush=True)
-print(json.dumps({"checked": checked, "ok": ok_count, "missing": len(missing),
-    "errors": errors, "missing_digests": missing}), flush=True)
-print("RESULTS_END", flush=True)
+            if VERBOSE: print('S3_ERROR %s %s' % (cs, st), file=sys.stderr, flush=True)
+        if checked % BATCH == 0:
+            print('PROGRESS %d %d %d' % (checked, len(missing), errors), flush=True)
+print('PROGRESS %d %d %d' % (checked, len(missing), errors), flush=True)
+print('RESULTS_START', flush=True)
+print(json.dumps({'checked': checked, 'ok': ok_count, 'missing': len(missing),
+    'errors': errors, 'missing_digests': missing}), flush=True)
+print('RESULTS_END', flush=True)
 '''
 
 
@@ -257,6 +269,9 @@ def main():
     parser.add_argument("--batch-size", type=int,
                         default=int(os.environ.get("BATCH_SIZE", "500")),
                         help="Blobs per progress batch (default: 500)")
+    parser.add_argument("--workers", type=int,
+                        default=int(os.environ.get("WORKERS", "24")),
+                        help="Parallel S3 HEAD workers inside the Quay pod (default: 24)")
     args = parser.parse_args()
 
     if args.fix_missing:
@@ -465,6 +480,7 @@ def main():
         "endpoint": s3["endpoint"],
         "batch_size": args.batch_size,
         "verbose": args.verbose,
+        "workers": args.workers,
     }
     creds_file = tempfile.NamedTemporaryFile(mode="w", suffix=".json",
                                              prefix="quay_creds_", delete=False)
