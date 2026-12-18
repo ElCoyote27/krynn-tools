@@ -9,9 +9,9 @@ This removes an organization and every blob that becomes unreferenced.
 To reclaim S3 space while keeping live repositories, use rhel-quay-s3-gc.py.
 
 Usage:
-  python3 rhel-quay-flush.py cquay3                          # dry-run
-  python3 rhel-quay-flush.py cquay3 --org ocp4 --execute     # delete repos
-  python3 rhel-quay-s3-gc.py cquay3                          # reclaim unlinked blobs only
+  python3 rhel-quay-flush.py <central-host>                          # dry-run
+  python3 rhel-quay-flush.py <central-host> --org ocp4 --execute     # delete repos
+  python3 rhel-quay-s3-gc.py <central-host>                          # reclaim unlinked blobs only
 
 Requirements:
   - SSH access with passwordless sudo to the target host
@@ -27,6 +27,8 @@ import sys
 import tempfile
 
 from quay_flush_sql import keep_checksum_sql, org_flush_sql
+from quay_org import checked_org
+from quay_s3 import extract_s3_config as _shared_extract_s3_config
 
 RED    = "\033[0;31m"
 GREEN  = "\033[0;32m"
@@ -75,68 +77,12 @@ def ssh_psql(host, pg_ct, db_user, db_name, query, single=False, timeout=300):
 
 
 def extract_s3_config(config_yaml):
-    """Parse Quay config.yaml and return S3 storage parameters."""
-    try:
-        import yaml
-        cfg = yaml.safe_load(config_yaml)
-    except ImportError:
-        return _extract_s3_regex(config_yaml)
-
-    dist = cfg.get("DISTRIBUTED_STORAGE_CONFIG", {})
-    if not dist:
-        return None
-    name = list(dist.keys())[0]
-    entry = dist[name]
-    params = entry[1] if isinstance(entry, list) and len(entry) > 1 else entry
-    if not isinstance(params, dict):
-        return None
-
-    ak = params.get("access_key", params.get("s3_access_key", ""))
-    sk = params.get("secret_key", params.get("s3_secret_key", ""))
-    bucket = params.get("bucket_name", params.get("s3_bucket", ""))
-    sp = params.get("storage_path", "/datastorage/registry").lstrip("/")
-    host = params.get("hostname", params.get("host", ""))
-    port = str(params.get("port", ""))
-    secure = str(params.get("is_secure", "true")).lower() in ("true", "yes", "1")
-    endpoint = f"{'https' if secure else 'http'}://{host}"
-    if port and port not in ("443", "80"):
-        endpoint += f":{port}"
-    return {"access_key": ak, "secret_key": sk, "bucket": bucket,
-            "path": sp, "endpoint": endpoint}
+    return _shared_extract_s3_config(config_yaml)
 
 
 def _extract_s3_regex(config_yaml):
-    import re
-    params = {}
-    in_storage = in_s3 = False
-    for line in config_yaml.splitlines():
-        s = line.strip().lstrip("- ")
-        if s.startswith("DISTRIBUTED_STORAGE_CONFIG"):
-            in_storage = True; continue
-        if in_storage and line and not line[0].isspace() and ":" in s:
-            in_storage = in_s3 = False; continue
-        if in_storage and any(t in s for t in ("S3Storage", "RadosGWStorage", "RHOCSStorage")):
-            in_s3 = True; continue
-        if in_s3:
-            m = re.match(
-                r"\s*-?\s*(access_key|s3_access_key|secret_key|s3_secret_key|"
-                r"s3_bucket|bucket_name|storage_path|host|hostname|port|is_secure)"
-                r":\s*(.*)", line)
-            if m:
-                params[m.group(1)] = m.group(2).strip().strip("\"' ")
-    host = params.get("host", params.get("hostname", ""))
-    port = params.get("port", "")
-    secure = params.get("is_secure", "true").lower() in ("true", "yes", "1")
-    endpoint = f"{'https' if secure else 'http'}://{host}"
-    if port and port not in ("443", "80"):
-        endpoint += f":{port}"
-    return {
-        "access_key": params.get("access_key", params.get("s3_access_key", "")),
-        "secret_key": params.get("secret_key", params.get("s3_secret_key", "")),
-        "bucket": params.get("s3_bucket", params.get("bucket_name", "")),
-        "path": params.get("storage_path", "/datastorage/registry").lstrip("/"),
-        "endpoint": endpoint,
-    }
+    return _shared_extract_s3_config(config_yaml)
+
 
 
 def read_quay_config(ssh_host):
@@ -189,7 +135,7 @@ def main():
     args = parser.parse_args()
 
     ssh_host = args.host
-    org_name = args.org
+    org_name = checked_org(args.org)
 
     print(f"=== Quay {org_name} Organization Flush (RHEL) ===")
     print()
@@ -262,8 +208,24 @@ def main():
         f"SELECT COALESCE(size_bytes, 0) FROM quotanamespacesize "
         f"WHERE namespace_user_id = {org_id};", single=True) or "0")
 
+    # Guardrails — detailed counts (parity with OCP)
+    def _count(q):
+        v = sql(q, single=True)
+        return int(v) if v and v.isdigit() else 0
+    _ROBOT_PREFIX = ("split_part(replace(u.username, 'robot$', ''), '+', 1) = '"
+                     + org_name + "'")
+    tag_count = _count(f"SELECT count(*) FROM tag t JOIN repository r ON r.id = t.repository_id WHERE r.namespace_user_id = {org_id};")
+    mirror_count = _count(f"SELECT count(*) FROM repomirrorconfig WHERE repository_id IN (SELECT id FROM repository WHERE namespace_user_id = {org_id});")
+    org_blobs = _count(f"SELECT count(DISTINCT i.id) FROM imagestorage i JOIN manifestblob mb ON mb.blob_id = i.id JOIN manifest m ON m.id = mb.manifest_id JOIN repository r ON r.id = m.repository_id WHERE r.namespace_user_id = {org_id};")
+    robots_total = _count("SELECT count(DISTINCT robot_account_id) FROM robotaccountmetadata;")
+    robots_org = _count("SELECT count(DISTINCT ram.robot_account_id) FROM robotaccountmetadata ram JOIN \"user\" u ON u.id = ram.robot_account_id WHERE " + _ROBOT_PREFIX + ";")
+    all_blobs = _count("SELECT count(*) FROM imagestorage;")
     print(f"Repositories: {repo_count}")
+    print(f"Tags: {tag_count}")
+    print(f"Mirror configs: {mirror_count}")
     print(f"Quota: {quota_bytes // 1024**3} GB ({quota_bytes} bytes)")
+    print(f"Blobs (in '{org_name}'): {org_blobs}   Blobs (all orgs): {all_blobs}")
+    print(f"Robot accounts kept: {robots_org} in '{org_name}' ({robots_total} total)")
 
     if not args.execute:
         print()
@@ -273,6 +235,12 @@ def main():
         print("          Blob rows use manifestblob.blob_id and uploadedblob.blob_id.")
         print("          Placement and signature rows use storage_id.")
         print("          Recorded namespace usage is set to 0. The quota limit is kept.")
+        print("          Robot accounts and blobs shared with other orgs are never deleted.")
+        rlist = sql("SELECT ram.robot_account_id || '  ' || u.username FROM robotaccountmetadata ram JOIN \"user\" u ON u.id = ram.robot_account_id WHERE " + _ROBOT_PREFIX + " ORDER BY 1;")
+        if rlist:
+            print("          Robot accounts that will be preserved:")
+            for line in rlist.splitlines():
+                print(f"            {line}")
         if args.s3_cleanup:
             print("          --s3-cleanup removes S3 objects no remaining repository uses.")
         sys.exit(0)
@@ -286,6 +254,13 @@ def main():
                     f"WHERE namespace_user_id = {org_id};", single=True)
     print(f"Remaining repositories: {remaining}")
     print(f"Recorded usage: {new_quota} bytes")
+    after_robots = _count("SELECT count(DISTINCT robot_account_id) FROM robotaccountmetadata;")
+    after_all_blobs = _count("SELECT count(*) FROM imagestorage;")
+    if after_robots == robots_total:
+        log_info(f"Robot accounts intact: {after_robots} total (unchanged)")
+    else:
+        log_warn(f"ROBOT COUNT CHANGED {robots_total} -> {after_robots}; investigate before re-mirror")
+    print(f"Blobs remaining (all orgs): {after_all_blobs} (shared blobs preserved)")
 
     # ─── S3 cleanup ─────────────────────────────────────────────────
     if args.s3_cleanup:

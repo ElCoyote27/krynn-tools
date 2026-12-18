@@ -15,10 +15,10 @@ Requirements:
 
 Examples:
   # Scan central quay
-  python3 rhel-check-quay-integrity.py cquay1 --org ocp4
+  python3 rhel-check-quay-integrity.py <central-host> --org ocp4
 
   # Purge stale refs (then re-run oc-mirror)
-  python3 rhel-check-quay-integrity.py cquay1 --org ocp4 --fix
+  python3 rhel-check-quay-integrity.py <central-host> --org ocp4 --fix
 """
 
 import argparse
@@ -29,6 +29,7 @@ import subprocess
 import sys
 import tempfile
 import textwrap
+from quay_org import checked_org
 
 # ─── Colors ──────────────────────────────────────────────────────────
 RED    = "\033[0;31m"
@@ -168,116 +169,56 @@ def target_is_local(host):
 
 # ─── Checker script (runs on the Quay host, never in the container) ─
 CHECKER_SCRIPT = r'''
-import os, sys, json, hashlib, hmac, datetime, ssl, http.client
-from urllib.parse import urlparse, quote
-
-# S3 is internal. Drop the proxy even if this host sourced /etc/profile.d/proxy.sh.
-for _k in ("http_proxy", "https_proxy", "HTTP_PROXY", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"):
-    os.environ.pop(_k, None)
-
+import boto3, botocore, sys, json, urllib3, threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
+urllib3.disable_warnings()
 cfg = json.load(open(sys.argv[1]))
-endpoint = cfg["endpoint"].rstrip("/")
-parsed = urlparse(endpoint)
-connect_host = parsed.hostname
-header_host = parsed.netloc
-bucket = cfg["bucket"]
-prefix = cfg["path"]
-region = cfg.get("region") or "us-east-1"
-service = "s3"
-empty = hashlib.sha256(b"").hexdigest()
-ctx = ssl._create_unverified_context()
-BATCH = cfg.get("batch_size", 500)
-VERBOSE = cfg.get("verbose", False)
-
-def sign_headers(canon_uri):
-    now = datetime.datetime.utcnow()
-    amz_date = now.strftime("%Y%m%dT%H%M%SZ")
-    datestamp = now.strftime("%Y%m%d")
-    headers = {
-        "host": header_host,
-        "x-amz-date": amz_date,
-        "x-amz-content-sha256": empty,
-    }
-    signed = sorted(headers)
-    canon_headers = "".join("%s:%s\n" % (hk, headers[hk]) for hk in signed)
-    signed_headers = ";".join(signed)
-    canon = "\n".join(["HEAD", canon_uri, "", canon_headers, signed_headers, empty])
-    scope = "%s/%s/%s/aws4_request" % (datestamp, region, service)
-    sts = "\n".join(["AWS4-HMAC-SHA256", amz_date, scope, hashlib.sha256(canon.encode()).hexdigest()])
-    def sign(keyb, msg):
-        return hmac.new(keyb, msg.encode(), hashlib.sha256).digest()
-    k = sign(("AWS4" + cfg["secret_key"]).encode(), datestamp)
-    k = sign(k, region)
-    k = sign(k, service)
-    k = sign(k, "aws4_request")
-    sig = hmac.new(k, sts.encode(), hashlib.sha256).hexdigest()
-    headers["Authorization"] = (
-        "AWS4-HMAC-SHA256 Credential=%s/%s, SignedHeaders=%s, Signature=%s"
-        % (cfg["access_key"], scope, signed_headers, sig))
-    return headers
-
-def connect():
-    port = parsed.port
-    if parsed.scheme == "https":
-        return http.client.HTTPSConnection(
-            connect_host, port or 443, context=ctx, timeout=60)
-    return http.client.HTTPConnection(connect_host, port or 80, timeout=60)
-
-conn = connect()
-
-def status_for(canon_uri):
-    global conn
-    last = None
-    for attempt in (1, 2):
-        try:
-            conn.request("HEAD", canon_uri, headers=sign_headers(canon_uri))
-            resp = conn.getresponse()
-            resp.read()
-            return resp.status
-        except Exception as exc:
-            last = exc
-            try:
-                conn.close()
-            except Exception:
-                pass
-            conn = connect()
-            if attempt == 2:
-                raise last
-
-missing, checked, ok_count, errors = [], 0, 0, 0
-for line in sys.stdin:
-    cs = line.strip()
-    if not cs or not cs.startswith("sha256:"):
-        continue
+BUCKET, PREFIX = cfg['bucket'], cfg['path']
+BATCH   = cfg.get('batch_size', 500)
+VERBOSE = cfg.get('verbose', False)
+WORKERS = int(cfg.get('workers', 24) or 24)
+_local = threading.local()
+def _client():
+    c = getattr(_local, 'c', None)
+    if c is None:
+        c = _local.c = boto3.client('s3', endpoint_url=cfg['endpoint'],
+            aws_access_key_id=cfg['access_key'],
+            aws_secret_access_key=cfg['secret_key'], verify=False)
+    return c
+def check(cs):
     digest = cs[7:]
-    key = "%s/sha256/%s/%s" % (prefix, digest[:2], digest)
-    canon_uri = "/" + "/".join(quote(p, safe="") for p in [bucket] + key.split("/"))
-    try:
-        code = status_for(canon_uri)
-        if code == 200:
-            ok_count += 1
-        elif code == 404:
-            missing.append(cs)
+    key = PREFIX + '/sha256/' + digest[:2] + '/' + digest
+    for attempt in (1,2,3):
+        try:
+            _client().head_object(Bucket=BUCKET, Key=key)
+            return (cs, 'ok')
+        except botocore.exceptions.ClientError as e:
+            code = e.response['Error']['Code']
+            if code in ('404', 'NoSuchKey'): return (cs, 'missing')
+            if code in ('503','SlowDown','500') and attempt < 3:
+                import time; time.sleep(attempt*0.5); continue
+            return (cs, 'err:'+str(code))
+        except Exception as e:
+            if attempt < 3:
+                import time; time.sleep(0.5); continue
+            return (cs, 'err:'+str(e))
+dig = [l.strip() for l in sys.stdin if l.strip().startswith('sha256:')]
+missing, checked, ok_count, errors = [], 0, 0, 0
+with ThreadPoolExecutor(max_workers=WORKERS) as ex:
+    for cs, st in [f.result() for f in as_completed([ex.submit(check, d) for d in dig])]:
+        checked += 1
+        if st == 'ok': ok_count += 1
+        elif st == 'missing': missing.append(cs)
         else:
             errors += 1
-            if VERBOSE:
-                print("S3_ERROR %s HTTP %s" % (cs, code), file=sys.stderr, flush=True)
-    except Exception as exc:
-        errors += 1
-        if VERBOSE:
-            print("S3_ERROR %s %s" % (cs, exc), file=sys.stderr, flush=True)
-    checked += 1
-    if checked % BATCH == 0:
-        print("PROGRESS %s %s %s" % (checked, len(missing), errors), flush=True)
-print("PROGRESS %s %s %s" % (checked, len(missing), errors), flush=True)
-print("RESULTS_START", flush=True)
-print(json.dumps({"checked": checked, "ok": ok_count, "missing": len(missing),
-    "errors": errors, "missing_digests": missing}), flush=True)
-print("RESULTS_END", flush=True)
-try:
-    conn.close()
-except Exception:
-    pass
+            if VERBOSE: print('S3_ERROR %s %s' % (cs, st), file=sys.stderr, flush=True)
+        if checked % BATCH == 0:
+            print('PROGRESS %d %d %d' % (checked, len(missing), errors), flush=True)
+print('PROGRESS %d %d %d' % (checked, len(missing), errors), flush=True)
+print('RESULTS_START', flush=True)
+print(json.dumps({'checked': checked, 'ok': ok_count, 'missing': len(missing),
+    'errors': errors, 'missing_digests': missing}), flush=True)
+print('RESULTS_END', flush=True)
 '''
 
 
@@ -287,8 +228,8 @@ def main():
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=textwrap.dedent("""\
             Examples:
-              python3 rhel-check-quay-integrity.py cquay1 --org ocp4
-              python3 rhel-check-quay-integrity.py cquay1 --org ocp4 --fix
+              python3 rhel-check-quay-integrity.py <central-host> --org ocp4
+              python3 rhel-check-quay-integrity.py <central-host> --org ocp4 --fix
 
             Note:
               Central Quay repos are NORMAL, not MIRROR — to restore missing
@@ -308,6 +249,9 @@ def main():
     parser.add_argument("--batch-size", type=int,
                         default=int(os.environ.get("BATCH_SIZE", "500")),
                         help="Blobs per progress batch (default: 500)")
+    parser.add_argument("--workers", type=int,
+                        default=int(os.environ.get("WORKERS", "24")),
+                        help="Parallel S3 HEAD workers inside Quay container (default: 24)")
     args = parser.parse_args()
 
     ssh_host = args.host
@@ -414,7 +358,7 @@ def main():
     log_info(f"S3 Endpoint: {s3['endpoint']}")
 
     # ─── Build org filter ───────────────────────────────────────────
-    org_name = args.org
+    org_name = checked_org(args.org) if args.org else ""
     if org_name:
         org_id = sql(f"SELECT id FROM public.\"user\" WHERE username = '{org_name}';",
                      single=True)
@@ -466,7 +410,7 @@ def main():
         "access_key": s3["access_key"], "secret_key": s3["secret_key"],
         "bucket": s3["bucket"], "path": s3["path"],
         "endpoint": s3["endpoint"],
-        "batch_size": args.batch_size, "verbose": args.verbose,
+        "batch_size": args.batch_size, "verbose": args.verbose, "workers": args.workers,
     }
     creds_file = tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False)
     json.dump(creds_data, creds_file)

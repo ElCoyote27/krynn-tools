@@ -25,20 +25,22 @@ License: Apache-2.0
 Maintainers: Vincent Cojot & Johann Peyrard
 """
 
+import argparse
 import base64
 import json
 import os
+import re
 import subprocess
 import sys
 import time
 from datetime import datetime, timezone
 
-NS_OBS  = "open-cluster-management-observability"
-NS_STOR = "openshift-storage"
-REALM   = "ocs-storagecluster-cephobjectstore"
-RGW_HOST = f"rook-ceph-rgw-{REALM}.{NS_STOR}.svc"
+NS_OBS  = os.environ.get("OBS_NS", "open-cluster-management-observability")
+NS_STOR = os.environ.get("STORAGE_NS", "openshift-storage")
+REALM   = os.environ.get("CEPH_REALM", "ocs-storagecluster-cephobjectstore")
+RGW_HOST = os.environ.get("RGW_HOST", f"rook-ceph-rgw-{REALM}.{NS_STOR}.svc")
 TOOLS   = "deploy/rook-ceph-tools"
-OBC_NAME = "grafana-mgmt"
+OBC_NAME = os.environ.get("OBC_NAME", "grafana-mgmt")
 
 
 def run(cmd, check=True, timeout=300):
@@ -99,11 +101,24 @@ def main():
     print("=============================================")
     print()
 
-    # --- Step 0: Confirm ---
-    confirm = input("This will DELETE all Thanos metrics and recreate the bucket. Continue? [y/N] ")
-    if confirm.lower() != "y":
-        print("Aborted.")
-        sys.exit(0)
+    # --- Step 0: Confirm (auto-detect, --yes/--dry-run) ---
+    ap = argparse.ArgumentParser(add_help=False)
+    ap.add_argument("--yes", action="store_true")
+    ap.add_argument("--dry-run", action="store_true")
+    ap.add_argument("--obs-namespace", default=NS_OBS)
+    ap.add_argument("--storage-namespace", default=NS_STOR)
+    a2, _ = ap.parse_known_args()
+    globals()["NS_OBS"] = a2.obs_namespace
+    globals()["NS_STOR"] = a2.storage_namespace
+    if a2.dry_run:
+        print("[DRY-RUN] No changes will be made")
+        print("  Would purge bucket, delete PVCs, recreate bucket — aborting dry-run")
+        return
+    if not a2.yes:
+        confirm = input("This will DELETE all Thanos metrics and recreate the bucket. Continue? [y/N] ")
+        if confirm.lower() != "y":
+            print("Aborted.")
+            sys.exit(0)
 
     try:
         tools_pod_name()
@@ -226,7 +241,7 @@ def main():
         print(f"  Check: oc get pods -n {NS_STOR} -l app=rook-ceph-rgw")
         sys.exit(1)
 
-    print(f"  Access Key: {ak}")
+    print(f"  Access Key: {ak[:4]}*** ({len(ak)} chars)  [redacted]")
 
     # --- Step 4: Purge bucket ---
     print()

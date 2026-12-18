@@ -12,6 +12,22 @@ still cleared when they have rows.
 
 EMPTY_LAYER = "a3ed95caeb02ffe68cdd9fd84406680ae93d633cb16422d00e8a7c22955b46d4"
 
+ORPHAN_WHERE = f"""
+NOT EXISTS (SELECT 1 FROM manifestblob m WHERE m.blob_id = i.id)
+AND NOT EXISTS (SELECT 1 FROM uploadedblob u WHERE u.blob_id = i.id)
+AND NOT EXISTS (SELECT 1 FROM apprblob a WHERE a.digest = i.content_checksum)
+AND COALESCE(i.content_checksum, '') <> 'sha256:{EMPTY_LAYER}'
+AND NOT EXISTS (
+    SELECT 1 FROM imagestorage i2
+    WHERE i2.content_checksum = i.content_checksum
+      AND i2.id <> i.id
+      AND (
+          EXISTS (SELECT 1 FROM manifestblob m WHERE m.blob_id = i2.id)
+          OR EXISTS (SELECT 1 FROM uploadedblob u WHERE u.blob_id = i2.id)
+      )
+)
+"""
+
 
 def org_flush_sql(org_id):
     org_id = int(org_id)

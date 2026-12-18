@@ -14,15 +14,17 @@ This tool deletes only those leftovers:
 Tags, manifests, linked blobs, and the uploads/ prefix are left in place.
 
 Usage:
-  python3 rhel-quay-s3-gc.py cquay3
-  python3 rhel-quay-s3-gc.py cquay3 --delete
+  python3 rhel-quay-s3-gc.py <central-host>3
+  python3 rhel-quay-s3-gc.py <central-host>3 --delete
 """
 
 import argparse
 import json
+from quay_flush_sql import ORPHAN_WHERE, EMPTY_LAYER
 import subprocess
 import sys
 import threading
+import os, shlex
 
 RED = "\033[0;31m"
 GREEN = "\033[0;32m"
@@ -84,11 +86,11 @@ def ssh(host, cmd, check=True, timeout=300, input_text=None):
 ssh.last_stderr = ""
 
 
-def psql(host, pg_ct, query, timeout=300):
+def psql(host, pg_ct, query, timeout=300, db_user="quayuser", db_name="quay"):
     if not query.endswith("\n"):
         query += "\n"
     remote = (
-        f"sudo podman exec -i {pg_ct} psql -U quayuser -d quay "
+        f"sudo podman exec -i {pg_ct} psql -U {db_user} -d {db_name} "
         f"-t -A -v ON_ERROR_STOP=1"
     )
     r = ssh(host, remote, check=True, timeout=timeout, input_text=query)
@@ -545,7 +547,7 @@ def run_scan(host, quay_ct, keep):
 def main():
     parser = argparse.ArgumentParser(
         description="Remove unreferenced Quay blobs from S3 on a RHEL host")
-    parser.add_argument("host", help="SSH target, for example cquay3")
+    parser.add_argument("host", help="SSH target, for example <central-host>3")
     parser.add_argument("--delete", action="store_true",
                         help="Delete unlinked database rows and their S3 objects")
     args = parser.parse_args()

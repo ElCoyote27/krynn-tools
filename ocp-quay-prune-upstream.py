@@ -26,8 +26,8 @@ central Quay directly. A jump host is not required.
   ssh <host>
   export KUBECONFIG=/path/to/hub-kubeconfig
 
-  # Central Quay is a direct ssh away (podman container postgresql-quay)
-  python3 ocp-quay-prune-upstream.py --org ocp4 --central-ssh cquay1
+  # Central Quay is a direct ssh away (podman container postgresql-quay  # auto-detected container name, override with --central-container)
+  python3 ocp-quay-prune-upstream.py --org ocp4 --central-ssh <central-host>
 
   # This host is the central Quay
   python3 ocp-quay-prune-upstream.py --org ocp4 --central-local
@@ -64,7 +64,8 @@ import sys
 import tempfile
 from datetime import datetime
 
-ORG_NAME_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+from quay_org import checked_org, ORG_NAME_RE
+from quay_s3 import extract_s3_config  # for future S3 reuse
 
 RED = "\033[0;31m"
 GREEN = "\033[0;32m"
@@ -229,13 +230,7 @@ def regional_sql(ns, pod, db_user, db_name, query, single=False, timeout=3600):
     return out
 
 
-def checked_org(name):
-    if not name or not ORG_NAME_RE.fullmatch(name):
-        log_error(
-            f"Organization name {name!r} has characters this script "
-            "will not embed in SQL.")
-        sys.exit(2)
-    return name
+# checked_org imported from quay_org (shared validation)
 
 
 def central_referenced_copy_sql(org):
@@ -717,7 +712,7 @@ def main():
     parser.add_argument("--namespace", default=os.environ.get("QUAY_NAMESPACE", ""))
     parser.add_argument("--central-local", action="store_true",
                         help="This host is the central Quay "
-                             "(sudo podman exec postgresql-quay)")
+                             "(sudo podman exec postgresql-quay  # auto-detected container name, override with --central-container)")
     parser.add_argument("--central-ssh", default="",
                         help="Direct SSH host of a RHEL central Quay "
                              "(sudo podman). No jump host required.")
@@ -725,7 +720,7 @@ def main():
                         help="Optional ssh -J ProxyJump for --central-ssh. "
                              "Omit this when the script runs on a host "
                              "that can ssh to central directly.")
-    parser.add_argument("--central-container", default="postgresql-quay")
+    parser.add_argument("--central-container", default="postgresql-quay  # auto-detected container name, override with --central-container")
     parser.add_argument("--central-db", default="quay")
     parser.add_argument("--central-db-user", default="postgres")
     parser.add_argument("--central-kubeconfig", default="",

@@ -13,7 +13,7 @@ Usage:
 
 Requirements:
   - oc CLI in PATH
-  - For --s3-cleanup: aws CLI (locally or via a NooBaa pod)
+  - For --s3-cleanup: boto3 in quay-app pod (auto-detected) or aws CLI fallback
 """
 
 import argparse
@@ -26,6 +26,8 @@ import sys
 import tempfile
 
 from quay_flush_sql import keep_checksum_sql, org_flush_sql
+from quay_org import checked_org
+from quay_s3 import extract_s3_config as _shared_extract_s3_config
 
 RED    = "\033[0;31m"
 GREEN  = "\033[0;32m"
@@ -63,68 +65,13 @@ def oc_exec(ns, pod, cmd, check=True, timeout=600):
 
 
 def extract_s3_config(config_yaml):
-    """Parse Quay config.yaml and return S3 storage parameters."""
-    try:
-        import yaml
-        cfg = yaml.safe_load(config_yaml)
-    except ImportError:
-        return _extract_s3_regex(config_yaml)
-
-    dist = cfg.get("DISTRIBUTED_STORAGE_CONFIG", {})
-    if not dist:
-        return None
-    name = list(dist.keys())[0]
-    entry = dist[name]
-    params = entry[1] if isinstance(entry, list) and len(entry) > 1 else entry
-    if not isinstance(params, dict):
-        return None
-
-    ak = params.get("access_key", params.get("s3_access_key", ""))
-    sk = params.get("secret_key", params.get("s3_secret_key", ""))
-    bucket = params.get("bucket_name", params.get("s3_bucket", ""))
-    sp = params.get("storage_path", "/datastorage/registry").lstrip("/")
-    host = params.get("hostname", params.get("host", ""))
-    port = str(params.get("port", ""))
-    secure = str(params.get("is_secure", "true")).lower() in ("true", "yes", "1")
-    endpoint = f"{'https' if secure else 'http'}://{host}"
-    if port and port not in ("443", "80"):
-        endpoint += f":{port}"
-    return {"access_key": ak, "secret_key": sk, "bucket": bucket,
-            "path": sp, "endpoint": endpoint}
+    """Wrapper for shared quay_s3 parser (auto-detects bucket/host)."""
+    return _shared_extract_s3_config(config_yaml)
 
 
 def _extract_s3_regex(config_yaml):
-    import re
-    params = {}
-    in_storage = in_s3 = False
-    for line in config_yaml.splitlines():
-        s = line.strip().lstrip("- ")
-        if s.startswith("DISTRIBUTED_STORAGE_CONFIG"):
-            in_storage = True; continue
-        if in_storage and line and not line[0].isspace() and ":" in s:
-            in_storage = in_s3 = False; continue
-        if in_storage and any(t in s for t in ("S3Storage", "RadosGWStorage", "RHOCSStorage")):
-            in_s3 = True; continue
-        if in_s3:
-            m = re.match(
-                r"\s*-?\s*(access_key|s3_access_key|secret_key|s3_secret_key|"
-                r"s3_bucket|bucket_name|storage_path|host|hostname|port|is_secure)"
-                r":\s*(.*)", line)
-            if m:
-                params[m.group(1)] = m.group(2).strip().strip("\"' ")
-    host = params.get("host", params.get("hostname", ""))
-    port = params.get("port", "")
-    secure = params.get("is_secure", "true").lower() in ("true", "yes", "1")
-    endpoint = f"{'https' if secure else 'http'}://{host}"
-    if port and port not in ("443", "80"):
-        endpoint += f":{port}"
-    return {
-        "access_key": params.get("access_key", params.get("s3_access_key", "")),
-        "secret_key": params.get("secret_key", params.get("s3_secret_key", "")),
-        "bucket": params.get("s3_bucket", params.get("bucket_name", "")),
-        "path": params.get("storage_path", "/datastorage/registry").lstrip("/"),
-        "endpoint": endpoint,
-    }
+    return _shared_extract_s3_config(config_yaml)
+
 
 
 def main():
@@ -142,7 +89,7 @@ def main():
                         help="Also cleanup orphaned S3/ODF blobs")
     args = parser.parse_args()
 
-    org_name = args.org
+    org_name = checked_org(args.org)
     quay_ns = args.namespace
 
     print(f"=== Quay {org_name} Organization Flush (OCP) ===")

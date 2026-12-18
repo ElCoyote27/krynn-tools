@@ -32,6 +32,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import base64, json as _json2
 
 RED    = "\033[0;31m"
 GREEN  = "\033[0;32m"
@@ -182,9 +183,10 @@ def main():
     # ─── Discover NooBaa ────────────────────────────────────────────
     noobaa_pod = oc("get pods -n openshift-storage -l noobaa-core=noobaa "
                     "-o jsonpath='{.items[0].metadata.name}'", check=False)
+    use_noobaa = True
     if not noobaa_pod:
-        log_error("No NooBaa core pod found.")
-        sys.exit(1)
+        log_warn("No NooBaa core pod found — falling back to boto3 in quay-app pod (MCG/RGW).")
+        use_noobaa = False
 
     nb_phase = oc(f"get pod {noobaa_pod} -n openshift-storage "
                   f"-o jsonpath='{{.status.phase}}'", check=False)
@@ -233,7 +235,7 @@ def main():
         log_error("Aborting to prevent accidental deletion of all S3 objects.")
         sys.exit(1)
 
-    # ─── Step 2: List S3 objects via NooBaa RPC ─────────────────────
+    # ─── Step 2: List S3 objects via NooBaa RPC (or boto3 fallback for MCG) ─────────────────────
     print("[2/5] Listing all S3 objects in NooBaa bucket (this may take a while)...")
 
     # Build the listing script — credentials passed via JSON file

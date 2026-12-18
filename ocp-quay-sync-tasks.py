@@ -6,7 +6,7 @@ from __future__ import annotations
 # Quay operator).  Read-only unless a write flag is given.
 #
 # Two Quay levels, two tool prefixes:
-#   - Central quays (cquay0, cquay1, cquay3, ...) are RHEL hosts running
+#   - Central quays (<central-host>, ...) are RHEL hosts (e.g. registry.example.com) running
 #     podman.  They sit in the DMZ, pull from the Red Hat CDN, and are
 #     the source of truth.  Use the rhel-quay-* tools over SSH.
 #   - Regional quays run on hub clusters, managed by the Quay operator.
@@ -1256,6 +1256,8 @@ def parse_args():
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
+    parser.add_argument("--org", default="", help="Filter report to one organization (auto-detected otherwise)")
+    parser.add_argument("--json", action="store_true", help="Machine-readable JSON output (no colors, for Ansible)")
     parser.add_argument(
         "--watch",
         nargs="?",
@@ -1398,6 +1400,11 @@ def process_registry(
         print("\n".join(report))
 
     snap = collect_snapshot(reg, codes, report_window)
+    if args.json:
+        import json as _js
+        out = {"hub_short": hub_short, "quay_ns": quay_ns, "quay_cr": quay_cr, "quay_ver": quay_ver, "summary": snap["summary"], "stuck": len(snap["stuck"]), "running": len(snap["running"]), "queued": len(snap["queued"]), "failed": len(snap["failed"]), "workers": snap["workers"], "activity": snap["activity"]}
+        print(_js.dumps(out, indent=2))
+        return
     show(snap, False, report_window)
 
     if want_requeue:

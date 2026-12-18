@@ -182,7 +182,7 @@ cfg = json.load(open('/tmp/_integrity_creds.json'))
 BUCKET, PREFIX = cfg['bucket'], cfg['path']
 BATCH   = cfg.get('batch_size', 500)
 VERBOSE = cfg.get('verbose', False)
-WORKERS = int(cfg.get('workers', 24) or 24)
+WORKERS = int(cfg.get('workers', 24) or 24)  # MCG gateway throttles >32; 24 is safe default
 _local = threading.local()
 def _client():
     c = getattr(_local, 'c', None)
@@ -194,12 +194,15 @@ def _client():
 def check(cs):
     digest = cs[7:]
     key = PREFIX + '/sha256/' + digest[:2] + '/' + digest
-    try:
-        _client().head_object(Bucket=BUCKET, Key=key)
-        return (cs, 'ok')
+    for attempt in (1,2,3):
+        try:
+            _client().head_object(Bucket=BUCKET, Key=key)
+            return (cs, 'ok')
     except botocore.exceptions.ClientError as e:
         code = e.response['Error']['Code']
         if code in ('404', 'NoSuchKey'): return (cs, 'missing')
+        if code in ('503','SlowDown','500') and attempt < 3:
+            import time; time.sleep(attempt*0.5); continue
         return (cs, 'err:' + str(code))
     except Exception as e:
         return (cs, 'err:' + str(e))
@@ -278,7 +281,7 @@ def main():
         args.fix = True
 
     quay_ns = args.namespace
-    org_name = args.org
+    org_name = checked_org(args.org) if args.org else ""
 
     print()
     print("=== Quay Blob Integrity Check (OCP) ===")
