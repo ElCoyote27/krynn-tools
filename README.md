@@ -1,6 +1,7 @@
 # krynn-tools
 
 A collection of system administration and diagnostic tools for Linux environments.
+( Provided without any warranty )
 
 ## 📊 System Analysis & Monitoring Tools
 
